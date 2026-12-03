@@ -5,9 +5,11 @@
  */
 
 #include <AK/Checked.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
 #include <LibIPC/Message.h>
+#include <poll.h>
 #include <sched.h>
 
 namespace IPC {
@@ -61,6 +63,16 @@ ErrorOr<void> MessageBuffer::transfer_message(Core::LocalSocket& socket, bool bl
     ReadonlyBytes bytes_to_write { m_data.span() };
     size_t writes_done = 0;
 
+    // How a message that does not fit the socket buffer is sent.
+    // The old loop called EventLoop::pump() whenever the socket was full and gave up after 100 writes, counting the
+    // successful ones too. pump() waits for the next event of *this* process, and the socket becoming writable is not
+    // one, so an otherwise idle sender (a web worker posting a large result) sat there for seconds per attempt, for
+    // minutes in total, and then dropped the connection. Any message needing more than 100 partial writes failed
+    // outright. Now: wait for the socket to become writable (briefly, so incoming messages are still serviced in
+    // between), with no limit on the number of writes and a time limit only on how long the peer may stay stuck.
+    static constexpr i64 max_stalled_milliseconds = 30'000;
+    Optional<MonotonicTime> stalled_since;
+
     while (!bytes_to_write.is_empty()) {
         ErrorOr<ssize_t> maybe_nwritten = 0;
         if (num_fds_to_transfer > 0) {
@@ -74,14 +86,19 @@ ErrorOr<void> MessageBuffer::transfer_message(Core::LocalSocket& socket, bool bl
 
         if (maybe_nwritten.is_error()) {
             if (auto error = maybe_nwritten.release_error(); error.is_errno()) {
-                // FIXME: This is a hacky way to at least not crash on large messages
-                // The limit of 100 writes is arbitrary, and there to prevent indefinite spinning on the EventLoop
-                if ((error.code() == EAGAIN || error.code() == EMSGSIZE) && writes_done < 100) {
-                    if (block_event_loop)
-                        sched_yield();
-                    else
-                        Core::EventLoop::current().pump();
-                    continue;
+                // EBUSY: the peer's queue of passed file descriptors is full, which is temporary as well.
+                bool const is_temporary = error.code() == EAGAIN || error.code() == EMSGSIZE || error.code() == EBUSY;
+                if (is_temporary) {
+                    auto now = MonotonicTime::now();
+                    if (!stalled_since.has_value())
+                        stalled_since = now;
+                    if ((now - *stalled_since).to_milliseconds() < max_stalled_milliseconds) {
+                        struct pollfd poll_fd = { socket.fd().value_or(-1), POLLOUT, 0 };
+                        (void)::poll(&poll_fd, 1, block_event_loop ? 50 : 10);
+                        if (!block_event_loop)
+                            Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
+                        continue;
+                    }
                 }
 
                 switch (error.code()) {
@@ -97,11 +114,12 @@ ErrorOr<void> MessageBuffer::transfer_message(Core::LocalSocket& socket, bool bl
             }
         }
 
+        stalled_since = {};
         bytes_to_write = bytes_to_write.slice(maybe_nwritten.value());
     }
 
-    if (writes_done > 1) {
-        dbgln("LibIPC::transfer_message FIXME Warning, needed {} writes needed to send message of size {}B, this is pretty bad, as it spins on the EventLoop", writes_done, m_data.size());
+    if (writes_done > 64) {
+        dbgln("LibIPC::transfer_message: needed {} writes to send a message of {} bytes", writes_done, m_data.size());
     }
 
     return {};

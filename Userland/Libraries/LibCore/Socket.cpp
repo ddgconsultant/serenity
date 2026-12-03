@@ -12,6 +12,12 @@
 namespace Core {
 
 static constexpr size_t MAX_LOCAL_SOCKET_TRANSFER_FDS = 64;
+// room for the fds of one receive_message() call. It was 64 (the send limit above),
+// but the kernel hands over queued fds only together with data, and one 4096-byte read can hold a couple of hundred
+// small messages that each carry an fd. With more than 64 of them queued, the rest stayed in the kernel while their
+// messages had already been read, and IPC broke with "Failed to parse IPC message" (RequestServer sends one fd per
+// request, so a page starting a few hundred requests quickly did this).
+static constexpr size_t MAX_LOCAL_SOCKET_RECEIVE_FDS = 1024;
 
 ErrorOr<int> Socket::create_fd(SocketDomain domain, SocketType type)
 {
@@ -444,7 +450,7 @@ ErrorOr<Bytes> LocalSocket::receive_message(AK::Bytes buffer, int flags, Vector<
         .iov_len = buffer.size(),
     };
 
-    alignas(struct cmsghdr) char control_buf[CMSG_SPACE(sizeof(int) * MAX_LOCAL_SOCKET_TRANSFER_FDS)] {};
+    alignas(struct cmsghdr) char control_buf[CMSG_SPACE(sizeof(int) * MAX_LOCAL_SOCKET_RECEIVE_FDS)] {};
 
     struct msghdr msg = {};
     msg.msg_iov = &iov;
