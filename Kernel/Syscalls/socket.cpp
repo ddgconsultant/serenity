@@ -209,6 +209,13 @@ ErrorOr<FlatPtr> Process::sys$sendmsg(int sockfd, Userspace<const struct msghdr*
         return EPIPE;
     }
 
+    // File descriptors used to be queued for the peer before it was known whether the
+    // data could be written. On a non-blocking socket with a full buffer the call then failed with EAGAIN, the caller
+    // retried, and the descriptors were queued a second time, leaving every later descriptor paired with the wrong
+    // message. Decide first.
+    if (msg.msg_controllen > 0 && !description->is_blocking() && !description->can_write())
+        return EAGAIN;
+
     if (msg.msg_controllen > 0) {
         // Handle command messages.
         auto cmsg_buffer = TRY(ByteBuffer::create_uninitialized(msg.msg_controllen));

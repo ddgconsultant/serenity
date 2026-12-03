@@ -515,7 +515,9 @@ ErrorOr<void> LocalSocket::sendfd(OpenFileDescription const& socket_description,
         return set_so_error(EINVAL);
     auto& queue = sendfd_queue_for(socket_description);
     // FIXME: Figure out how we should limit this properly.
-    if (queue.size() > 128)
+    // was 128. RequestServer passes one fd per request, and a page that starts a
+    // few hundred requests faster than WebContent reads them overflowed the queue, which broke the IPC stream.
+    if (queue.size() > 4096)
         return set_so_error(EBUSY);
     SOCKET_TRY(queue.try_append(move(passing_description)));
     return {};
