@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/TemporaryChange.h>
 #include <AK/ByteReader.h>
 #include <AK/MemoryStream.h>
 #include <LibCore/Socket.h>
@@ -259,7 +260,23 @@ ErrorOr<void> MessagePort::send_message_on_socket(SerializedTransferRecord const
     IPC::Encoder encoder(buffer);
     MUST(encoder.encode(serialize_with_transfer_result));
 
+    // One message at a time. A message larger than the socket buffer is written in
+    // pieces, and the event loop runs between the pieces (so that incoming messages are still read). That let the next
+    // posted message start while this one was half written, and the two were interleaved on the socket; the receiver
+    // then failed to parse everything that followed. A web worker that posts several large messages in a row (pdf.js
+    // sending a page's drawing operations) hit this every time. Messages posted meanwhile now wait their turn.
+    if (m_is_sending_message) {
+        m_messages_waiting_to_be_sent.append(move(buffer));
+        return {};
+    }
+    TemporaryChange sending { m_is_sending_message, true };
     TRY(buffer.transfer_message(*m_socket));
+    while (!m_messages_waiting_to_be_sent.is_empty()) {
+        if (!m_socket || !m_socket->is_open())
+            break;
+        auto next = m_messages_waiting_to_be_sent.take_first();
+        TRY(next.transfer_message(*m_socket));
+    }
     return {};
 }
 

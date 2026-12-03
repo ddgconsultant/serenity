@@ -11,6 +11,7 @@
 #include <AK/Weakable.h>
 #include <LibCore/Socket.h>
 #include <LibIPC/File.h>
+#include <LibIPC/Message.h>
 #include <LibWeb/Bindings/Transferable.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Forward.h>
@@ -98,6 +99,10 @@ private:
     } m_socket_state { SocketState::Header };
     size_t m_socket_incoming_message_size { 0 };
     Queue<IPC::File> m_unprocessed_fds;
+
+    // see send_message_on_socket().
+    bool m_is_sending_message { false };
+    Vector<IPC::MessageBuffer> m_messages_waiting_to_be_sent;
     Vector<u8> m_buffered_data;
 
     JS::GCPtr<DOM::EventTarget> m_worker_event_target;

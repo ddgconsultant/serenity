@@ -147,6 +147,15 @@ static ErrorType error_name_to_type(String const& name)
 // 1. Fill up the memory with all the values, but without translating references
 // 2. Translate all the references into the appropriate form
 
+// The index an object gets in the serialization memory must count every object of
+// the whole message, because that is how the deserializer numbers them. The counter used to live in each Serializer,
+// and a typed array's buffer is serialized by a nested Serializer that started again at 0. So as soon as a message
+// held an ArrayBuffer view, later back-references pointed at the wrong object, and a second view of the same buffer
+// hit an assertion. Web workers exchange exactly such messages (pdf.js does), and the worker or the page crashed.
+// The counter is now shared by the outermost Serializer and everything nested in it.
+static u32 s_serialization_next_id = 0;
+static u32 s_serialization_depth = 0;
+
 class Serializer {
 public:
     Serializer(JS::VM& vm, SerializationMemory& memory, bool for_storage)
@@ -154,6 +163,13 @@ public:
         , m_memory(memory)
         , m_for_storage(for_storage)
     {
+        if (s_serialization_depth++ == 0)
+            s_serialization_next_id = 0;
+    }
+
+    ~Serializer()
+    {
+        --s_serialization_depth;
     }
 
     // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
@@ -348,7 +364,7 @@ public:
         }
 
         // 25. Set memory[value] to serialized.
-        m_memory.set(make_handle(value), m_next_id++);
+        m_memory.set(make_handle(value), s_serialization_next_id++);
 
         // 26. If deep is true, then:
         if (deep) {
@@ -440,7 +456,6 @@ public:
 private:
     JS::VM& m_vm;
     SerializationMemory& m_memory; // JS value -> index
-    u32 m_next_id { 0 };
     SerializationRecord m_serialized;
     bool m_for_storage { false };
 };
@@ -640,7 +655,8 @@ WebIDL::ExceptionOr<void> serialize_viewed_array_buffer(JS::VM& vm, Vector<u32>&
 
     // 4. Assert: bufferSerialized.[[Type]] is "ArrayBuffer", "ResizableArrayBuffer", "SharedArrayBuffer", or "GrowableSharedArrayBuffer".
     // NOTE: We currently only implement this for ArrayBuffer
-    VERIFY(buffer_serialized[0] == ValueTag::ArrayBuffer);
+    // a buffer that was already serialized (a second view of it) is a back-reference.
+    VERIFY(buffer_serialized[0] == ValueTag::ArrayBuffer || buffer_serialized[0] == ValueTag::ObjectReference);
 
     // 5. If value has a [[DataView]] internal slot, then set serialized to { [[Type]]: "ArrayBufferView", [[Constructor]]: "DataView",
     //    [[ArrayBufferSerialized]]: bufferSerialized, [[ByteLength]]: value.[[ByteLength]], [[ByteOffset]]: value.[[ByteOffset]] }.
@@ -787,6 +803,8 @@ public:
         case ValueTag::ArrayBufferView: {
             auto* realm = m_vm.current_realm();
             auto array_buffer_value = TRY(deserialize());
+            if (!array_buffer_value.is_object() || !is<JS::ArrayBuffer>(array_buffer_value.as_object()))
+                return WebIDL::DataCloneError::create(*m_vm.current_realm(), "ArrayBufferView without an ArrayBuffer"_string);
             auto& array_buffer = verify_cast<JS::ArrayBuffer>(array_buffer_value.as_object());
             auto constructor_name = TRY(deserialize_string(m_vm, m_serialized, m_position));
             u32 byte_length = deserialize_primitive_type<u32>(m_serialized, m_position);
@@ -805,7 +823,10 @@ public:
                 JS_ENUMERATE_TYPED_ARRAYS
 #undef __JS_ENUMERATE
 #undef CREATE_TYPED_ARRAY
-                VERIFY(typed_array_ptr != nullptr); // FIXME: Handle errors better here? Can a fuzzer put weird stuff in the buffer?
+                if (!typed_array_ptr) {
+                    dbgln("StructuredDeserialize: unknown typed array constructor '{}'", constructor_name);
+                    return WebIDL::DataCloneError::create(*m_vm.current_realm(), "Unknown typed array type"_string);
+                }
                 typed_array_ptr->set_byte_length(byte_length);
                 typed_array_ptr->set_byte_offset(byte_offset);
                 value = typed_array_ptr;
