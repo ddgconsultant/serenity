@@ -967,10 +967,19 @@ TraversalDecision PaintableWithLines::hit_test(CSSPixelPoint position, HitTestTy
             return TraversalDecision::Break;
     }
 
+    // A box that clips its own content (overflow other than visible) cannot be hit
+    // through text that overflows it and is not painted. Without this, a "visually hidden" heading (a 1x1 px box with
+    // overflow: hidden and nowrap text, the usual screen-reader-only pattern) swallowed every click on whatever was
+    // drawn where its invisible text would have been: a whole toolbar, in the app that showed this.
+    bool const clips_own_content = computed_values().overflow_x() != CSS::Overflow::Visible || computed_values().overflow_y() != CSS::Overflow::Visible;
+    bool const position_is_inside_own_box = absolute_padding_box_rect().contains(position_adjusted_by_scroll_offset);
+
     for (auto const& fragment : fragments()) {
         if (fragment.paintable().stacking_context())
             continue;
         auto fragment_absolute_rect = fragment.absolute_rect();
+        if (clips_own_content && !position_is_inside_own_box)
+            continue;
         if (fragment_absolute_rect.contains(position_adjusted_by_scroll_offset)) {
             if (fragment.paintable().hit_test(position, type, callback) == TraversalDecision::Break)
                 return TraversalDecision::Break;
