@@ -15,6 +15,7 @@
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
+#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -34,6 +35,7 @@
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseButton.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
+#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/UIEvents/WheelEvent.h>
 
 namespace Web {
@@ -172,6 +174,79 @@ Painting::PaintableBox const* EventHandler::paint_root() const
     return m_navigable->active_document()->paintable_box();
 }
 
+// Pointer Events for the mouse. This LibWeb has the PointerEvent interface but
+// never dispatched one, so pages that listen for pointerdown/pointermove/pointerup (instead of mouse events) got no input.
+// Each is dispatched right before the mouse event of the same kind, on the same target.
+static JS::NonnullGCPtr<UIEvents::PointerEvent> create_pointer_event(JS::Realm& realm, FlyString const& event_name, CSSPixelPoint screen, CSSPixelPoint page, CSSPixelPoint client, CSSPixelPoint offset, Optional<CSSPixelPoint> movement, i16 button, unsigned buttons, unsigned modifiers)
+{
+    UIEvents::PointerEventInit event_init {};
+    event_init.ctrl_key = modifiers & UIEvents::Mod_Ctrl;
+    event_init.shift_key = modifiers & UIEvents::Mod_Shift;
+    event_init.alt_key = modifiers & UIEvents::Mod_Alt;
+    event_init.meta_key = modifiers & UIEvents::Mod_Super;
+    event_init.screen_x = screen.x().to_double();
+    event_init.screen_y = screen.y().to_double();
+    event_init.client_x = client.x().to_double();
+    event_init.client_y = client.y().to_double();
+    if (movement.has_value()) {
+        event_init.movement_x = movement.value().x().to_double();
+        event_init.movement_y = movement.value().y().to_double();
+    }
+    event_init.button = button;
+    event_init.buttons = buttons;
+    event_init.pointer_id = 1;
+    event_init.pointer_type = "mouse"_string;
+    event_init.is_primary = true;
+    event_init.pressure = buttons ? UIEvents::PointerEvent::ACTIVE_PRESSURE_DEFAULT_IN_ACTIVE_BUTTON_STATE : 0;
+    // For a trusted pointermove, getCoalescedEvents() contains at least one event; drawing code that iterates it
+    // (free-hand pens) otherwise records no points at all.
+    if (event_name == "pointermove"sv) {
+        auto coalesced = UIEvents::PointerEvent::create(realm, event_name, event_init, page.x().to_double(), page.y().to_double(), offset.x().to_double(), offset.y().to_double());
+        coalesced->set_is_trusted(true);
+        event_init.coalesced_events.append(JS::make_handle(*coalesced));
+    }
+    auto event = UIEvents::PointerEvent::create(realm, event_name, event_init, page.x().to_double(), page.y().to_double(), offset.x().to_double(), offset.y().to_double());
+    event->set_is_trusted(true);
+    event->set_bubbles(true);
+    event->set_cancelable(true);
+    event->set_composed(true);
+    return event;
+}
+
+// While a modal dialog is open, the rest of the page is inert: it must not
+// receive clicks. Without this, clicks went "through" a modal dialog to whatever was drawn next to it.
+static bool is_blocked_by_modal_dialog(DOM::Node const& node)
+{
+    HTML::HTMLDialogElement const* topmost_modal = nullptr;
+    for (auto const& element : node.document().top_layer_elements()) {
+        if (!is<HTML::HTMLDialogElement>(*element))
+            continue;
+        auto const& dialog = static_cast<HTML::HTMLDialogElement const&>(*element);
+        if (dialog.is_modal() && dialog.has_attribute(HTML::AttributeNames::open))
+            topmost_modal = &dialog;
+    }
+    return topmost_modal && !topmost_modal->is_inclusive_ancestor_of(node);
+}
+
+static i16 pointer_button_code(u32 button)
+{
+    switch (static_cast<UIEvents::MouseButton>(button)) {
+    case UIEvents::MouseButton::Primary:
+        return 0;
+    case UIEvents::MouseButton::Middle:
+        return 1;
+    case UIEvents::MouseButton::Secondary:
+        return 2;
+    case UIEvents::MouseButton::Backward:
+        return 3;
+    case UIEvents::MouseButton::Forward:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+
 EventResult EventHandler::handle_mousewheel(CSSPixelPoint viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, int wheel_delta_x, int wheel_delta_y)
 {
     if (should_ignore_device_input_event())
@@ -300,6 +375,9 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint viewport_position, CSSPix
             auto offset = compute_mouse_event_offset(position, *layout_node);
             auto client_offset = compute_mouse_event_client_offset(position);
             auto page_offset = compute_mouse_event_page_offset(client_offset);
+            if (is_blocked_by_modal_dialog(*node))
+                return EventResult::Handled;
+            node->dispatch_event(create_pointer_event(node->realm(), "pointerup"_fly_string, screen_position, page_offset, client_offset, offset, {}, pointer_button_code(button), buttons, modifiers));
             node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(node->realm(), UIEvents::EventNames::mouseup, screen_position, page_offset, client_offset, offset, {}, button, buttons, modifiers).release_value_but_fixme_should_propagate_errors());
             handled_event = EventResult::Handled;
 
@@ -437,6 +515,9 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint viewport_position, CSSP
         auto offset = compute_mouse_event_offset(position, *layout_node);
         auto client_offset = compute_mouse_event_client_offset(position);
         auto page_offset = compute_mouse_event_page_offset(client_offset);
+        if (is_blocked_by_modal_dialog(*node))
+            return EventResult::Handled;
+        node->dispatch_event(create_pointer_event(node->realm(), "pointerdown"_fly_string, screen_position, page_offset, client_offset, offset, {}, pointer_button_code(button), buttons, modifiers));
         node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(node->realm(), UIEvents::EventNames::mousedown, screen_position, page_offset, client_offset, offset, {}, button, buttons, modifiers).release_value_but_fixme_should_propagate_errors());
     }
 
@@ -576,6 +657,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint viewport_position, CSSP
 
             m_mousemove_previous_screen_position = screen_position;
 
+            node->dispatch_event(create_pointer_event(node->realm(), "pointermove"_fly_string, screen_position, page_offset, client_offset, offset, movement, -1, buttons, modifiers));
             bool continue_ = node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(node->realm(), UIEvents::EventNames::mousemove, screen_position, page_offset, client_offset, offset, movement, UIEvents::MouseButton::Primary, buttons, modifiers).release_value_but_fixme_should_propagate_errors());
             if (!continue_)
                 return EventResult::Cancelled;
@@ -852,7 +934,13 @@ EventResult EventHandler::fire_keyboard_event(FlyString const& event_name, HTML:
     if (!document->is_fully_active())
         return EventResult::Dropped;
 
-    if (JS::GCPtr<DOM::Element> focused_element = document->focused_element()) {
+    // after a click on something that cannot take focus, the "focused element" here is
+    // the root <html> element. Other browsers send key events to <body> in that state, and pages test for exactly that
+    // (event.target === document.body), so treat the root element as "nothing focused".
+    JS::GCPtr<DOM::Element> focused_element_or_null = document->focused_element();
+    if (focused_element_or_null && focused_element_or_null == document->document_element() && document->body())
+        focused_element_or_null = nullptr;
+    if (JS::GCPtr<DOM::Element> focused_element = focused_element_or_null) {
         if (is<HTML::NavigableContainer>(*focused_element)) {
             auto& navigable_container = verify_cast<HTML::NavigableContainer>(*focused_element);
             if (navigable_container.content_navigable())
