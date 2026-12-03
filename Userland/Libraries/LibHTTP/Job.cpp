@@ -293,7 +293,8 @@ auto Job::parse_headers(auto& stream, bool in_trailers) -> Coroutine<ErrorOr<voi
             // There's also the possibility that the server responds with 204 (No Content),
             // and manages to set a Content-Length anyway, in such cases ignore Content-Length and quit early;
             // As the HTTP spec explicitly prohibits presence of Content-Length when the response code is 204.
-            if (m_code == 204) {
+            // 304 and 1xx have no body either; waiting for one stalls until the server closes.
+            if (m_code == 204 || m_code == 304 || (m_code >= 100 && m_code < 200)) {
                 co_await finish_up();
                 co_return {};
             }
@@ -522,6 +523,10 @@ auto Job::read_response() -> Coroutine<ErrorOr<void>>
 
     CO_TRY(co_await parse_status(stream));
     CO_TRY(co_await parse_headers(stream, false));
+    // parse_headers() finishes the job itself for body-less responses. Going on to
+    // parse_body() then left this coroutine waiting on a socket that had already been handed back for reuse.
+    if (m_has_scheduled_finish || m_request_done)
+        co_return {};
     auto should_read_trailers = CO_TRY(co_await parse_body(stream));
     if (should_read_trailers)
         CO_TRY(co_await parse_headers(stream, true));
@@ -543,13 +548,20 @@ void Job::on_socket_connected()
     if (m_socket->write_until_depleted(raw_request).is_error())
         return deferred_invoke([this] { did_fail(Core::NetworkJob::Error::TransmissionFailed); });
 
-    Core::EventLoop::current().adopt_coroutine([this] mutable -> Coroutine<void> {
-        auto result = co_await read_response();
+    // The job is passed as coroutine *parameters* (copied into the coroutine frame)
+    // instead of lambda captures. A capturing lambda coroutine reads its captures from the closure object, which is a
+    // temporary that is gone by the time the coroutine resumes, so the error path called did_fail() on a garbage
+    // pointer and crashed RequestServer. The strong reference also keeps the job alive until the coroutine is done.
+    Core::EventLoop::current().adopt_coroutine([](Job* self, NonnullRefPtr<Job> protector) -> Coroutine<void> {
+        (void)protector;
+        auto result = co_await self->read_response();
         if (result.is_error()) {
             dbgln("Job: Failed to read response: {}", result.error());
-            did_fail(Core::NetworkJob::Error::TransmissionFailed);
+            // A job that has already reported its result must not report a failure on top of it.
+            if (!self->m_has_scheduled_finish && !self->m_request_done && self->on_finish)
+                self->did_fail(Core::NetworkJob::Error::TransmissionFailed);
         }
-    }());
+    }(this, *this));
 }
 
 Coroutine<void> Job::finish_up()
