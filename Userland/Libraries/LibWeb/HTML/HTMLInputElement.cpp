@@ -598,6 +598,10 @@ WebIDL::ExceptionOr<void> HTMLInputElement::set_value(String const& value)
                 update_placeholder_visibility();
 
                 set_the_selection_range(m_text_node->length(), m_text_node->length());
+                // the caret used for typing is the document's cursor position, which
+                // stayed where it was, so text typed after a script set the value went in at the old position.
+                if (document().focused_element() == this)
+                    document().set_cursor_position(DOM::Position::create(realm, *m_text_node, m_text_node->length()));
             }
 
             update_shadow_tree();
