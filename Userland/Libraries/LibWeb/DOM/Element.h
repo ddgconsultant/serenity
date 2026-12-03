@@ -235,6 +235,15 @@ public:
     JS::NonnullGCPtr<Geometry::DOMRect> get_bounding_client_rect() const;
     JS::NonnullGCPtr<Geometry::DOMRectList> get_client_rects() const;
 
+    // see Element.idl.
+    void set_pointer_capture(i32 pointer_id) { m_captured_pointer_id = pointer_id; }
+    void release_pointer_capture(i32 pointer_id)
+    {
+        if (m_captured_pointer_id == pointer_id)
+            m_captured_pointer_id = {};
+    }
+    bool has_pointer_capture(i32 pointer_id) const { return m_captured_pointer_id == pointer_id; }
+
     virtual JS::GCPtr<Layout::Node> create_layout_node(NonnullRefPtr<CSS::StyleProperties>);
     virtual void adjust_computed_style(CSS::StyleProperties&) { }
 
@@ -502,6 +511,8 @@ private:
     bool m_in_top_layer { false };
 
     OwnPtr<CSS::CountersSet> m_counters_set;
+
+    Optional<i32> m_captured_pointer_id;
 };
 
 template<>
