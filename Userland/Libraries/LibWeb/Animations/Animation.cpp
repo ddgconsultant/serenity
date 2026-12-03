@@ -1032,6 +1032,8 @@ WebIDL::ExceptionOr<void> Animation::silently_set_current_time(Optional<double> 
 void Animation::update_finished_state(DidSeek did_seek, SynchronouslyNotify synchronously_notify)
 {
     auto& realm = this->realm();
+    // see the end of this function.
+    bool const was_already_finished = m_is_finished;
 
     // 1. Let the unconstrained current time be the result of calculating the current time substituting an unresolved
     //    time value for the hold time if did seek is false. If did seek is true, the unconstrained current time is
@@ -1185,6 +1187,12 @@ void Animation::update_finished_state(DidSeek did_seek, SynchronouslyNotify sync
         m_current_finished_promise = WebIDL::create_promise(realm);
         m_is_finished = false;
     }
+
+    // An animation that had already finished and is still finished shows the same
+    // thing as on the previous tick. Invalidating it anyway (this runs for every animation on every timeline tick)
+    // made one finished transition repaint the whole page 30+ times a second for as long as the page lived.
+    if (was_already_finished && current_finished_state && did_seek == DidSeek::No)
+        return;
 
     invalidate_effect();
 }

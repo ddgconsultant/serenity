@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/FontFaceSet.h>
@@ -180,6 +182,26 @@ void EventLoop::process()
         // NOTE: If we entered style-layout-repaint steps, then we need to wait for them to finish before doing next iteration.
         schedule();
         return;
+    }
+
+    // Cap "update the rendering" (animation frame callbacks, style, layout, paint) at
+    // about 30 times a second. Without a cap, a page that keeps a requestAnimationFrame loop going is run as fast as
+    // the CPU allows; with one CPU in the guest that starves the Browser and WindowServer and the desktop stalls.
+    {
+        static constexpr i64 min_frame_interval_ms = 33;
+        static MonotonicTime s_last_rendering_update = MonotonicTime::now() - AK::Duration::from_milliseconds(min_frame_interval_ms);
+        static RefPtr<Core::Timer> s_rendering_timer;
+        auto since_last = (MonotonicTime::now() - s_last_rendering_update).to_milliseconds();
+        if (since_last < min_frame_interval_ms) {
+            if (!s_rendering_timer)
+                s_rendering_timer = Core::Timer::create_single_shot(1, [] { HTML::main_thread_event_loop().schedule(); });
+            if (!s_rendering_timer->is_active())
+                s_rendering_timer->start(static_cast<int>(min_frame_interval_ms - since_last));
+            if (m_task_queue->has_runnable_tasks() || (!m_microtask_queue->is_empty() && !m_performing_a_microtask_checkpoint))
+                schedule();
+            return;
+        }
+        s_last_rendering_update = MonotonicTime::now();
     }
 
     m_is_running_reflow_steps = true;

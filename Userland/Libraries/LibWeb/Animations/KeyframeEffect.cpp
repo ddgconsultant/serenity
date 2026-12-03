@@ -954,6 +954,12 @@ void KeyframeEffect::update_style_properties()
     if (!target)
         return;
 
+    // An element that is not rendered (display: none, itself or an ancestor) has no
+    // layout node. Its animations must not cost anything; without this, an infinite CSS animation on a hidden element
+    // forced a repaint of the whole page on every frame, for ever. Style is recomputed when the element is shown again.
+    if (!target->layout_node())
+        return;
+
     CSS::StyleProperties* style = nullptr;
     if (!pseudo_element_type().has_value())
         style = target->computed_css_values();
