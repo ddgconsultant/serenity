@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibJS/Console.h>
 #include <LibJS/Runtime/ConsoleObject.h>
@@ -601,6 +602,20 @@ void PageClient::request_file(Web::FileRequest file_request)
 void PageClient::page_did_request_color_picker(Color current_color)
 {
     client().async_did_request_color_picker(m_id, current_color);
+}
+
+// the data travels as shared memory; a multi-megabyte drawing does not fit the
+// IPC socket's message path.
+void PageClient::page_did_request_download(String const& suggested_name, ReadonlyBytes data)
+{
+    auto buffer = Core::AnonymousBuffer::create_with_size(max(data.size(), static_cast<size_t>(1)));
+    if (buffer.is_error()) {
+        dbgln("Download of '{}' failed: could not allocate {} bytes of shared memory", suggested_name, data.size());
+        return;
+    }
+    if (!data.is_empty())
+        memcpy(buffer.value().data<u8>(), data.data(), data.size());
+    client().async_did_request_download(m_id, MUST(String::formatted("{}:{}", data.size(), suggested_name)), buffer.release_value());
 }
 
 void PageClient::page_did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)

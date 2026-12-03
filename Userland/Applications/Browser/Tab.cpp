@@ -18,6 +18,10 @@
 #include "History/HistoryWidget.h"
 #include "InspectorWidget.h"
 #include "StorageWidget.h"
+#include <LibCore/File.h>
+#include <LibCore/System.h>
+#include <LibCore/StandardPaths.h>
+#include <AK/LexicalPath.h>
 #include <AK/StringBuilder.h>
 #include <Applications/Browser/TabGML.h>
 #include <Applications/Browser/URLBox.h>
@@ -566,6 +570,35 @@ Tab::Tab(BrowserWindow& window)
             view().color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
 
         m_dialog = nullptr;
+    };
+
+    // a file the page made (<a download>) is written to the Downloads folder,
+    // under the name the page asked for (made unique), and the user is told where it went.
+    view().on_request_download = [this](String const& suggested_name, ReadonlyBytes data) {
+        auto base_name = LexicalPath::basename(suggested_name.to_byte_string());
+        if (base_name.is_empty() || base_name == "."sv || base_name == ".."sv)
+            base_name = "download";
+        LexicalPath directory { Core::StandardPaths::downloads_directory() };
+        (void)Core::System::mkdir(directory.string(), 0755);
+        auto path = directory.append(base_name);
+        LexicalPath parsed { base_name };
+        for (size_t counter = 1; !Core::System::stat(path.string()).is_error() && counter < 1000; ++counter) {
+            auto numbered = parsed.extension().is_empty()
+                ? ByteString::formatted("{} ({})", parsed.title(), counter)
+                : ByteString::formatted("{} ({}).{}", parsed.title(), counter, parsed.extension());
+            path = directory.append(numbered);
+        }
+        auto write = [&]() -> ErrorOr<void> {
+            auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write));
+            TRY(file->write_until_depleted(data));
+            return {};
+        };
+        if (auto result = write(); result.is_error()) {
+            GUI::MessageBox::show_error(&this->window(), ByteString::formatted("Could not save {}: {}", path.string(), result.error()));
+            return;
+        }
+        dbgln("Download saved: {} ({} bytes)", path.string(), data.size());
+        GUI::MessageBox::show(&this->window(), ByteString::formatted("Saved to {}", path.string()), "Download"sv, GUI::MessageBox::Type::Information);
     };
 
     view().on_request_file_picker = [this](auto const& accepted_file_types, auto allow_multiple_files) {

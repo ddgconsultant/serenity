@@ -559,6 +559,20 @@ void WebContentClient::did_request_color_picker(u64 page_id, Color const& curren
     }
 }
 
+// "size:name" + shared memory, see WebContent's PageClient::page_did_request_download().
+void WebContentClient::did_request_download(u64 page_id, String const& suggested_name, Core::AnonymousBuffer const& data)
+{
+    auto view = view_for_page_id(page_id);
+    if (!view.has_value() || !view->on_request_download || !data.is_valid())
+        return;
+    auto parts = suggested_name.bytes_as_string_view().split_view(':', SplitBehavior::KeepEmpty);
+    auto size = parts.is_empty() ? Optional<size_t> {} : parts[0].to_number<size_t>();
+    if (!size.has_value() || *size > data.size())
+        return;
+    auto name = suggested_name.bytes_as_string_view().substring_view(parts[0].length() + 1);
+    view->on_request_download(MUST(String::from_utf8(name)), ReadonlyBytes { data.data<u8>(), *size });
+}
+
 void WebContentClient::did_request_file_picker(u64 page_id, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
 {
     if (auto view = view_for_page_id(page_id); view.has_value()) {

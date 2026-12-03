@@ -8,11 +8,16 @@
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/Bindings/HTMLAnchorElementPrototype.h>
 #include <LibWeb/DOM/DOMTokenList.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/Fetch/Infrastructure/URL.h>
+#include <LibWeb/FileAPI/Blob.h>
+#include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/PixelUnits.h>
 #include <LibWeb/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
@@ -127,6 +132,31 @@ void HTMLAnchorElement::activation_behavior(Web::DOM::Event const& event)
     // FIXME: 6. If element has a download attribute, or if the user has expressed a preference to download the
     //     hyperlink, then download the hyperlink created by element with hyperlinkSuffix set to hyperlinkSuffix and
     //     userInvolvement set to userInvolvement.
+
+    // <a download> for data the page made itself (blob: and data: URLs), which
+    // is how web apps save files. Following such a link instead (the FIXME above) replaced the app with an error page
+    // and lost the user's work. The bytes are read here, at click time, because pages revoke the blob URL right after
+    // the click. Other URLs still fall through to navigation.
+    if (has_attribute(HTML::AttributeNames::download)) {
+        auto url = document().parse_url(get_attribute_value(HTML::AttributeNames::href));
+        Optional<ByteBuffer> data;
+        if (url.is_valid() && url.scheme() == "blob"sv) {
+            if (auto entry = FileAPI::resolve_a_blob_url(url); entry.has_value()) {
+                if (auto copy = ByteBuffer::copy(entry->object->raw_bytes()); !copy.is_error())
+                    data = copy.release_value();
+            }
+        } else if (url.is_valid() && url.scheme() == "data"sv) {
+            if (auto data_url = Fetch::Infrastructure::process_data_url(url); !data_url.is_error())
+                data = move(data_url.value().body);
+        }
+        if (data.has_value()) {
+            auto suggested_name = get_attribute_value(HTML::AttributeNames::download);
+            if (suggested_name.is_empty())
+                suggested_name = "download"_string;
+            document().page().client().page_did_request_download(suggested_name, data->bytes());
+            return;
+        }
+    }
 
     // 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix set to hyperlinkSuffix and userInvolvement set to userInvolvement.
     follow_the_hyperlink(hyperlink_suffix, user_involvement);
