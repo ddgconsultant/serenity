@@ -25,6 +25,11 @@ namespace JS {
 
 BlockAllocator::~BlockAllocator()
 {
+#ifdef AK_OS_SERENITY
+    // blocks are carved out of larger mappings (see allocate_block()) and stay
+    // mapped until the process exits.
+    return;
+#endif
     for (auto* block : m_blocks) {
         ASAN_UNPOISON_MEMORY_REGION(block, HeapBlock::block_size);
         if (munmap(block, HeapBlock::block_size) < 0) {
@@ -36,34 +41,53 @@ BlockAllocator::~BlockAllocator()
 
 void* BlockAllocator::allocate_block([[maybe_unused]] char const* name)
 {
+#ifdef AK_OS_SERENITY
+    // One mmap() per 4 KiB block (plus a set_mmap_name() on every reuse and a
+    // munmap()+mmap() on every free) gave a large page 100,000+ memory regions in one process. Every one of those
+    // system calls then became slow, and a single garbage collection that freed many blocks froze the page for
+    // minutes inside the kernel. It also drained the kernel heap, which pays for each region.
+    // Blocks are now carved out of 1 MiB mappings and recycled without any system call. They are not handed back to
+    // the system while the process lives.
+    if (m_blocks.is_empty()) {
+        static constexpr size_t blocks_per_serenity_chunk = 256;
+        auto chunk_size = blocks_per_serenity_chunk * HeapBlock::block_size;
+        auto* chunk = (u8*)serenity_mmap(nullptr, chunk_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_RANDOMIZED | MAP_PRIVATE, -1, 0, HeapBlock::block_size, "LibJS: HeapBlocks");
+        if (chunk == MAP_FAILED) {
+            chunk = (u8*)serenity_mmap(nullptr, chunk_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0, HeapBlock::block_size, "LibJS: HeapBlocks");
+        }
+        VERIFY(chunk != MAP_FAILED);
+        m_blocks.ensure_capacity(blocks_per_serenity_chunk);
+        for (size_t index = 0; index < blocks_per_serenity_chunk; ++index)
+            m_blocks.unchecked_append(chunk + index * HeapBlock::block_size);
+    }
+    // To reduce predictability, take a random block from the cache.
+    return m_blocks.unstable_take(get_random_uniform(m_blocks.size()));
+#else
     if (!m_blocks.is_empty()) {
         // To reduce predictability, take a random block from the cache.
         size_t random_index = get_random_uniform(m_blocks.size());
         auto* block = m_blocks.unstable_take(random_index);
         ASAN_UNPOISON_MEMORY_REGION(block, HeapBlock::block_size);
         LSAN_REGISTER_ROOT_REGION(block, HeapBlock::block_size);
-#ifdef AK_OS_SERENITY
-        if (set_mmap_name(block, HeapBlock::block_size, name) < 0) {
-            perror("set_mmap_name");
-            VERIFY_NOT_REACHED();
-        }
-#endif
         return block;
     }
 
-#ifdef AK_OS_SERENITY
-    auto* block = (HeapBlock*)serenity_mmap(nullptr, HeapBlock::block_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_RANDOMIZED | MAP_PRIVATE, -1, 0, HeapBlock::block_size, name);
-#else
     auto* block = (HeapBlock*)mmap(nullptr, HeapBlock::block_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-#endif
     VERIFY(block != MAP_FAILED);
     LSAN_REGISTER_ROOT_REGION(block, HeapBlock::block_size);
     return block;
+#endif
 }
 
 void BlockAllocator::deallocate_block(void* block)
 {
     VERIFY(block);
+
+#ifdef AK_OS_SERENITY
+    // see allocate_block().
+    m_blocks.append(block);
+    return;
+#endif
 
 #if defined(USE_FALLBACK_BLOCK_DEALLOCATION)
     // If we can't use any of the nicer techniques, unmap and remap the block to return the physical pages while keeping the VM.
