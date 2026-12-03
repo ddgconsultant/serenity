@@ -143,6 +143,8 @@ struct Connection {
     bool has_started { false };
     URL::URL current_url {};
     Core::ElapsedTimer timer {};
+    // running since the connection last became idle; see recreate_socket_if_needed().
+    Core::ElapsedTimer idle_timer {};
     Optional<JobData> job_data {};
     Proxy proxy {};
     size_t max_queue_length { 0 };
@@ -181,6 +183,11 @@ void dump_jobs();
 constexpr static size_t MaxConcurrentConnectionsPerURL = 4;
 constexpr static size_t ConnectionKeepAliveTimeMilliseconds = 10'000;
 constexpr static size_t ConnectionCacheQueueHighWatermark = 4;
+// An idle keep-alive connection is only reused for this long. Servers close idle
+// connections themselves (Apache: after 5 seconds by default), and notifications are off while a connection is idle,
+// so that goes unnoticed here. A request sent on such a connection was never answered: the page waited for ever, and
+// once every connection to the host was stuck like that, so did any navigation to it.
+constexpr static i64 MaxIdleTimeBeforeReconnectMilliseconds = 2'500;
 
 template<typename T>
 Coroutine<ErrorOr<void>> recreate_socket_if_needed(T& connection, URL::URL const& url)
@@ -188,7 +195,9 @@ Coroutine<ErrorOr<void>> recreate_socket_if_needed(T& connection, URL::URL const
     using SocketType = typename T::SocketType;
     using SocketStorageType = typename T::StorageType;
 
-    if (!connection.socket || !connection.socket->is_open() || connection.socket->is_eof()) {
+    bool const idle_for_too_long = connection.idle_timer.is_valid() && connection.idle_timer.elapsed_milliseconds() > MaxIdleTimeBeforeReconnectMilliseconds;
+    connection.idle_timer = {};
+    if (!connection.socket || !connection.socket->is_open() || connection.socket->is_eof() || idle_for_too_long) {
         connection.socket = nullptr;
         // Create another socket for the connection.
         auto set_socket = [&](NonnullOwnPtr<SocketStorageType>&& socket) -> ErrorOr<void> {

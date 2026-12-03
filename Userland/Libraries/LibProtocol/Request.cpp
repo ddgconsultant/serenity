@@ -127,9 +127,21 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
     };
 
     m_internal_stream_data->on_finish = [this, user_on_finish = move(user_on_finish)]() {
-        if (!m_internal_stream_data->user_finish_called && m_internal_stream_data->read_stream->is_eof()) {
+        // a request whose pipe could not be created has no stream; treat it as ended.
+        if (!m_internal_stream_data->user_finish_called && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof())) {
             m_internal_stream_data->user_finish_called = true;
-            user_on_finish(m_internal_stream_data->success, m_internal_stream_data->total_size);
+            // Close our end of the pipe now that everything has been read. It used to
+            // stay open until the Request object was garbage collected, i.e. for the life of the page: ~440 pipes for
+            // the CadCraft app, each pinning a 128 KiB buffer in the kernel's small address space. A reload then ran
+            // the kernel out of address space ("RegionTree: Failed to allocate anywhere") and WebContent crashed.
+            // The stream is moved out first because the callback may destroy this Request.
+            auto finished_stream = move(m_internal_stream_data->read_stream);
+            auto finished_notifier = m_internal_stream_data->read_notifier;
+            auto success = m_internal_stream_data->success;
+            auto total_size = m_internal_stream_data->total_size;
+            if (finished_notifier)
+                finished_notifier->close();
+            user_on_finish(success, total_size);
         }
     };
 
@@ -137,6 +149,8 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         static constexpr size_t buffer_size = 256 * KiB;
         static char buffer[buffer_size];
 
+        if (!m_internal_stream_data->read_stream)
+            return;
         do {
             auto result = m_internal_stream_data->read_stream->read_some({ buffer, buffer_size });
             if (result.is_error() && (!result.error().is_errno() || (result.error().is_errno() && result.error().code() != EINTR)))

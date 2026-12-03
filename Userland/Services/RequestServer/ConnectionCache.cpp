@@ -61,6 +61,7 @@ void request_did_finish(URL::URL const& url, Core::Socket const* socket)
             // Immediately mark the connection as finished, as new jobs will never be run if they are queued
             // before the deferred_invoke() below runs otherwise.
             connection->has_started = false;
+            connection->idle_timer = Core::ElapsedTimer::start_new();
             connection->socket->set_notifications_enabled(false);
 
             Core::deferred_invoke([&connection, &cache_entry = *it->value, key = it->key, &cache] {
