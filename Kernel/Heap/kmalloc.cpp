@@ -387,7 +387,10 @@ struct KmallocGlobalData {
     void enable_expansion()
     {
         // FIXME: This range can be much bigger on 64-bit, but we need to figure something out for 32-bit.
-        auto reserved_region = MUST(MM.allocate_unbacked_region_anywhere(64 * MiB, 1 * MiB));
+        // was 64 MiB. Every mmap()ed region costs kernel heap, and LibJS maps each
+        // 4 KiB heap block separately, so a big web app (tens of thousands of regions in WebContent) exhausted the
+        // kernel heap: mmap() then failed with ENOMEM although gigabytes of RAM were free, and WebContent crashed.
+        auto reserved_region = MUST(MM.allocate_unbacked_region_anywhere(288 * MiB, 1 * MiB));
 
         expansion_data = KmallocGlobalData::ExpansionData {
             .virtual_range = reserved_region->range(),
