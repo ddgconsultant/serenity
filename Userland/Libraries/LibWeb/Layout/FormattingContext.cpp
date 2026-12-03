@@ -1016,6 +1016,21 @@ void FormattingContext::compute_height_for_absolutely_positioned_non_replaced_el
             margin_bottom = CSS::Length::make_px(remainder / 2);
         };
 
+        // 'height: fit-content' (and min-/max-content) is treated as auto up to here,
+        // and auto with both top and bottom set means "stretch between them". A content-sized height must use the
+        // content's height instead. Every <dialog> is styled 'height: fit-content; inset-block: 0; margin: auto' by the
+        // default stylesheet, so without this every modal dialog was drawn as tall as the window.
+        {
+            auto const& specified_height = box.computed_values().height();
+            if (height.is_auto() && !top.is_auto() && !bottom.is_auto()
+                && (specified_height.is_fit_content() || specified_height.is_min_content() || specified_height.is_max_content())) {
+                auto maybe_height = compute_auto_height_for_absolutely_positioned_element(box, available_space, before_or_after_inside_layout);
+                if (!maybe_height.has_value())
+                    return height;
+                height = apply_min_max_height_constraints(CSS::Length::make_px(maybe_height.value()));
+            }
+        }
+
         // If all three of top, height, and bottom are auto:
         if (top.is_auto() && height.is_auto() && bottom.is_auto()) {
             // First set any auto values for margin-top and margin-bottom to 0,
